@@ -2,18 +2,104 @@
 
 A minimal reproduction for [bazel-diff](https://github.com/Tinder/bazel-diff).
 
-With `--fineGrainedHashExternalRepos`, `generate-hashes` in the default mode links a target to the
-toolchains it can resolve, when those toolchains reach a fine-grained repository. With `--partialGraph`,
-we don't see these links, also in a full generation (no `--baseHashes`). As a result, a change that
-reaches a target only through toolchain resolution impacts the target in the default mode, but not
-with `--partialGraph`.
+Seen with bazel-diff 82.0.0 and 83.0.0, and Bazel 9.3.3.
 
-We expected the two modes to select the same targets, because the README says that a fallback "costs
+## What fails
+
+A target gets its data through a toolchain. The toolchain's data changes. The default mode reports the
+target as impacted, but `--partialGraph` does not, also in a full generation (no `--baseHashes`).
+
+### The workspace in one picture
+
+```
+MODULE.bazel
+  tool_data.version(version = "1")        <- the only line the branch changes
+  register_toolchains("//toolchain:demo_toolchain")
+        |
+        | the module extension generates a repository
+        v
+@tool_data//:version.txt  = "tool version 1"
+        |
+        | "data" attribute
+        v
+//toolchain:demo_toolchain_impl            (the toolchain)
+        |
+        | registered for //toolchain:toolchain_type
+        v
+//app:bin                                  (the reader)
+  reader rule, toolchains = [toolchain_type]
+  copies the toolchain's data into bin.txt
+```
+
+`//app:bin` has no attribute that names the toolchain. It only asks for a toolchain of a type, and Bazel
+finds the toolchain at analysis time, through toolchain resolution.
+
+### What the branch changes
+
+```
+main:               version = "1"  ->  bin.txt = "tool version 1"
+bump-tool-version:  version = "2"  ->  bin.txt = "tool version 2"
+```
+
+The output of `//app:bin` changes, so we expect bazel-diff to report `//app:bin` as impacted.
+
+### What each mode sees
+
+bazel-diff builds a graph of which target depends on which. A change moves up the arrows, from the
+changed target to every target that depends on it.
+
+Default mode: bazel-diff adds a link from each reader to the toolchains it can resolve.
+
+```
+@tool_data//:version.txt   CHANGED
+        ^
+        |
+demo_toolchain_impl        CHANGED
+        ^
+        |  toolchain link (added by bazel-diff)
+        |
+//app:bin                  CHANGED   <- impacted
+```
+
+`--partialGraph`: we don't see the toolchain link.
+
+```
+@tool_data//:version.txt   CHANGED
+        ^
+        |
+demo_toolchain_impl        CHANGED
+
+        (no link)
+
+//app:bin                  unchanged <- not impacted
+```
+
+Both modes find the same changed targets at the bottom. Only the default mode carries the change up to
+`//app:bin`.
+
+### Why the link may be missing
+
+Plain `bazel query` doesn't show the link, because `//app:bin` names only a toolchain *type*. bazel-diff
+adds these links in an extra step, and that step runs only under some conditions (see
+[Possible cause](#possible-cause)):
+
+```
+add toolchain links?
+  needs: fine-grained external repos      yes (@tool_data)
+  needs: physical_sources                 default mode: yes
+                                          --partialGraph: no  <- step skipped
+```
+
+Without fine-grained repositories, the step is skipped in both modes. Then neither mode reports
+`//app:bin`, and the modes agree. That is why this reproduction passes
+`--fineGrainedHashExternalRepos=@tool_data`, and why the toolchain's data comes from that repository.
+
+### What we expected
+
+We expected the two modes to select the same targets, because bazel-diff's README says that a fallback "costs
 speed, never correctness", and that the nightly `partial-graph-bench` checks "exact agreement with the
 default mode". It is possible that this case is outside what `--partialGraph` is meant to cover. If so,
 a note in the README would help.
-
-Seen with bazel-diff 82.0.0 and 83.0.0, and Bazel 9.3.3.
 
 ## The workspace
 
@@ -106,7 +192,22 @@ Our reading of the v82.0.0 and v83.0.0 sources. It may be incomplete:
 
 ## Impact on a real workspace
 
-In a large monorepo with `--fineGrainedHashExternalReposFile` (every reachable external repository),
-4,746 of about 141,000 rules had toolchain edges only in the default mode. A lockfile bump of one module
-extension changed a `rules_foreign_cc` built-cmake toolchain in both modes. The default mode selected the
-20 targets that resolve that toolchain, and `--partialGraph` (full generation on both sides) selected none of them.
+We found this in a large monorepo that passes `--fineGrainedHashExternalReposFile` with every reachable
+external repository. There, 4,746 of about 141,000 rules had toolchain links only in the default mode.
+
+```
+lockfile bump of one module extension
+   -> ... -> rules_foreign_cc built-cmake toolchain   CHANGED (both modes)
+                  ^
+                  | toolchain link (default mode only)
+                  |
+      4 targets that resolve the cmake, ninja or make toolchains
+                  ^
+                  |
+      16 targets that depend on them
+
+default mode: 20 targets impacted      --partialGraph (full generation on both sides): none of them
+```
+
+When `--partialGraph` hashes choose what CI tests, a real toolchain upgrade can change these targets
+without CI testing them.
