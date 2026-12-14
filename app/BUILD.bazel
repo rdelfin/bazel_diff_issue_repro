@@ -1,0 +1,4 @@
+load("//toolchain:defs.bzl", "reader")
+
+# Copies the resolved toolchain's data file into bin.txt.
+reader(name = "bin")

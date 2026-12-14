@@ -1,0 +1,8 @@
+module(name = "bazel_diff_partial_graph_repro")
+
+register_toolchains("//toolchain:demo_toolchain")
+
+# Generates @tool_data, whose version.txt is the toolchain's data file.
+tool_data = use_extension("//third_party:tool_data.bzl", "tool_data")
+tool_data.version(version = "1")
+use_repo(tool_data, "tool_data")
